@@ -25,17 +25,22 @@ class InferDataset(data.Dataset):
         self.imgs_path = [dataset_path+seq+'/bev_imgs/'+imgs_p[i] for i in range(0,len(imgs_p), sample_inteval)]
 
         # gt_pose
+        # poses: 形状为 (N, 12) 的numpy数组，N是图像数量，每行包含一个图像的位姿信息
+        # 每个图像的位姿信息包含平移和旋转部分，共12个元素, 就是齐次矩阵的前三行
         self.poses = np.loadtxt(dataset_path+'poses/'+seq+'.txt')[::sample_inteval]
 
 
     def __getitem__(self, index):
         
+        # 灰度图
         img = cv2.imread(self.imgs_path[index], 0)
         if 0:  #test rotation
             mat = cv2.getRotationMatrix2D((img.shape[1]//2, img.shape[0]//2 ), np.random.randint(0,360), 1)
             img = cv2.warpAffine(img, mat, img.shape[:2])
 
+        # 归一化到 [0, 1/256]
         img = (img.astype(np.float32))/256 
+        # 扩展为 3 通道
         img = img[np.newaxis, :, :].repeat(3,0)
         
         return  img, index
@@ -47,54 +52,88 @@ class InferDataset(data.Dataset):
 def evaluateResults(seq, global_descs, local_feats, dataset, match_results_save_path=None):
 
     if match_results_save_path is not None: 
+        # 创建保存目录
         os.system('mkdir -p ' + match_results_save_path)
         all_errs = []
+        # 图像 CHW 编码改为 HWC 编码, 第一维表示 batch
         local_feats = local_feats.transpose(0,2,3,1)
 
+    # 单位 [m]
     gt_thres = 5  # gt threshold
+    
+    # faiss 是一个高效的相似度搜索库
+    # 创建Faiss索引对象，使用L2距离（欧几里得距离）进行相似度计算
+    # global_descs: 形状为 (N, D) 的numpy数组，N是图像数量，D是特征维度
+    # faiss_index: IndexFlatL2对象，支持精确的L2距离搜索
     faiss_index = faiss.IndexFlatL2(global_descs.shape[1]) 
+    
+    # 将数据库图像的全局描述符添加到索引中
+    # global_descs[:dataset.db_split_index]: 数据库部分的全局描述符
+    #   dataset.db_split_index: 数据库和查询集的分割点索引
     faiss_index.add(global_descs[:dataset.db_split_index])
 
+    # 搜索最相似的图像，返回距离和预测结果
+    # 输入参数:
+    #   global_descs[dataset.db_split_index+int(200/dataset.sample_inteval):]: 查询集的全局描述符
+    #       dataset.db_split_index: 数据库结束位置
+    #       int(200/dataset.sample_inteval): 避免时间上过于接近的图像被检索
+    #   1: 返回top-1结果，即每个查询只返回最相似的1个数据库图像
+    # 返回值:
+    #   _: 距离数组，形状为 (num_queries, 1)，包含每个查询到最相似图像的L2距离（这里被忽略）
+    #   predictions: 预测结果数组，形状为 (num_queries, 1)，包含每个查询对应的最相似数据库图像的索引
     _, predictions = faiss_index.search(global_descs[dataset.db_split_index+int(200/dataset.sample_inteval):], 1)  #top1
     
-    
+    # 设置评估起始点，跳过前200帧作为缓冲区
     eval_start_split_point = dataset.db_split_index+int(200/dataset.sample_inteval)
+    # 总的正样本数量
     all_positives = 0
+    # 真正例数量
     tp = 0
+
+    # 遍历每个预测结果
     for q_idx, pred in enumerate(predictions):
 
+        # 计算要查询的图像索引
         query_idx = eval_start_split_point+q_idx
+        # 计算查询位置与数据库中所有位置的平方距离(这玩意得多费劲啊我靠...)
         gt_dis = (dataset.poses[query_idx] - dataset.poses[:dataset.db_split_index])**2
+        # 找到所有正样本的索引，正样本定义为位置距离小于阈值的样本
         positives = np.where(np.sum(gt_dis[:,[3,7,11]],axis=1) < gt_thres**2 )[0]
+
+        # 如果有正样本
         if len(positives)>0:
             all_positives+=1
+
+            # 如果预测结果在正样本中
             if pred[0] in positives:
                 tp += 1
 
+            # 可视化支持
             if match_results_save_path is not None:
 
+                # 匹配帧的索引
                 index = pred[0]
 
-
+                # 准备查询图像和数据库图像，转换为HWC格式并恢复到0-255范围
                 query_im = dataset[query_idx][0].transpose(1,2,0)*256
                 db_im = dataset[index][0].transpose(1,2,0)*256
-
                 query_im = query_im.astype(np.uint8)
                 db_im = db_im.astype(np.uint8)
 
+                # 使用FAST特征检测器检测关键点
                 fast = cv2.FastFeatureDetector_create()
-                im_side = db_im.shape[0]
-
                 query_kps = fast.detect(query_im, None)
                 db_kps = fast.detect(db_im, None)
 
-                
+                # 提取关键点对应的局部特征描述符, 关键点是根据 FAST 方法选择的, 描述符则是自己算的(local_feats)
+                # local_feats: 形状为 (N, H, W, D) 的numpy数组，N是图像数量，H和W是图像的高度和宽度，D是特征维度
+                #              它是给图像每个像素都算了一个特征向量
                 query_des = [local_feats[query_idx][int(kp.pt[1]),int(kp.pt[0])] for kp in query_kps]
                 db_des = [local_feats[index][int(kp.pt[1]),int(kp.pt[0])] for kp in db_kps]
-                
                 query_des = np.array(query_des)
                 db_des = np.array(db_des)
                 
+                # 暴力匹配
                 matcher = cv2.BFMatcher()
                 matches = matcher.knnMatch(query_des, db_des, k=2)
                 
@@ -104,6 +143,7 @@ def evaluateResults(seq, global_descs, local_feats, dataset, match_results_save_
                 points1 = np.float32([query_kps[m.queryIdx].pt for m in all_match]) 
                 points2 = np.float32([db_kps[m.trainIdx].pt for m in all_match])
 
+                im_side = db_im.shape[0]
                 H, mask, max_csc_num = rigidRansac((np.array([[im_side//2,im_side//2]]-points1)*0.4),(np.array([[im_side//2,im_side//2]]-points2))*0.4)# cv2.findHomography(points1, points2, cv2.RANSAC, 4.0)
                 
                 q_pose = dataset.poses[query_idx]
