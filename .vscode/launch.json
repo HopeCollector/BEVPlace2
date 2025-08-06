@@ -1,0 +1,16 @@
+{
+    "configurations": [
+        {
+            "name": "Test Model",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/main.py",
+            "console": "integratedTerminal",
+            "cwd": "${workspaceFolder}",
+            "args": [
+                "--mode=test",
+                "--load_from=./runs/Aug08_10-17-29"
+            ],
+        }
+    ]
+}
