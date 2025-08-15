@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-
+from torchvision.models import ResNet34_Weights
 
 import torchvision.models as models
 
@@ -66,8 +66,10 @@ class REM(nn.Module):
         super(REM, self).__init__()
         
         # cnn backbone
-        pretrain = not from_scratch
-        encoder = models.resnet34(pretrained=pretrain) #resnet34
+        if from_scratch:
+            encoder = models.resnet34(weights=None)          # 不加载预训练权重
+        else:
+            encoder = models.resnet34(weights=ResNet34_Weights.DEFAULT)
         layers = list(encoder.children())[:-4]
         self.encoder = nn.Sequential(*layers)
 
