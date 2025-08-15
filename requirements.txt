@@ -8,3 +8,6 @@ argparse
 h5py
 tensorboardX
 imgaug
+ipykernel
+open3d
+zarr
